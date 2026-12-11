@@ -13,3 +13,9 @@ pnpm() { npx --yes "$(node -p 'require("./package.json").packageManager')" "$@";
 pnpm install --frozen-lockfile
 pnpm build
 pnpm inject
+
+# The installer launches Discord with EQUICORD_USER_DATA_DIR set to this checkout, and every restart inherits it, so
+# Discord would read settings from here instead of ~/Library/Application Support/Equicord. Relaunch it clean.
+osascript -e 'quit app "Discord"'
+while pgrep -xq Discord; do sleep 1; done
+open -a Discord
