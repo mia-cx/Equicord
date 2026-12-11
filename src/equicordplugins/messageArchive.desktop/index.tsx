@@ -70,6 +70,8 @@ interface Session {
     /** Set by /backfill: this channel goes first, and the session ends with it unless `continueAfter`. */
     channelId?: string;
     continueAfter?: boolean;
+    /** Set by /backfill with `server`: this server finishes first, then the session ends, or moves on one server at a time with `continueAfter`. */
+    server?: string;
     /** Set by /backfill pause; resuming pushes `end` back by the time spent paused. */
     pausedAt?: number;
 }
@@ -260,6 +262,11 @@ function flipServer(guildId: string) {
 
 const isPrivate = ([kind]: ConversationPath) => kind === "dms" || kind === "groups";
 
+/** Backfill by server treats every DM and group as one server, under the id Discord's own links use for them. */
+const DIRECT_MESSAGES = "@me";
+const serverOf = (channel: Channel) => channel.guild_id || DIRECT_MESSAGES;
+const serverLabel = (server: string) => server === DIRECT_MESSAGES ? "your direct messages" : "this server";
+
 const inScope = (path: ConversationPath) =>
     isPrivate(path) ? settings.store.directMessages
         : settings.store.serverMessages && (path[0] === "servers" ? serverInScope(path[1]) : settings.store.servers);
@@ -389,10 +396,10 @@ interface PackageTarget {
 
 /**
  * The next `limit` messages of yours from the data package that backfill will open: ones the archive doesn't have
- * yet, in channels you can still open. Channels go one at a time, starting with `firstChannelId` when given, then the
- * one you last wrote in, each finished newest first before the next.
+ * yet, in channels you can still open, only in `server` when given. Channels go one at a time, starting with
+ * `firstChannelId` when given, then the one you last wrote in, each finished newest first before the next.
  */
-async function upcomingPackageMessages(limit: number, firstChannelId?: string) {
+async function upcomingPackageMessages(limit: number, firstChannelId?: string, server?: string) {
     const upcoming: PackageTarget[] = [];
     const ordered = [...packageChannels].sort((a, b) => Number(b.channelId === firstChannelId) - Number(a.channelId === firstChannelId));
 
@@ -400,6 +407,7 @@ async function upcomingPackageMessages(limit: number, firstChannelId?: string) {
         let cursor = packageCursor[channelId] ?? 0;
         const channel = ChannelStore.getChannel(channelId);
         if (cursor >= messageIds.length || !channel || unreachable.has(channelId)) continue;
+        if (server && serverOf(channel) !== server) continue;
         if (channel.guild_id && !PermissionStore.can(PermissionsBits.VIEW_CHANNEL | PermissionsBits.READ_MESSAGE_HISTORY, channel)) continue;
 
         const path = conversationPath(channelId, guildId);
@@ -425,10 +433,10 @@ async function upcomingPackageMessages(limit: number, firstChannelId?: string) {
  * presses Page Down and Page Up twice, the second one to get above the message itself, so Discord also loads the
  * messages after and before it. A channel Discord won't switch to is passed over until the next reload; one that opens
  * but loads slowly, as when Discord is rate limited, is tried again after the next wait. Returns false once every
- * package message you can open is archived.
+ * package message you can open, in `server` when given, is archived.
  */
-async function openPackageMessage(firstChannelId?: string) {
-    const [next] = await upcomingPackageMessages(1, firstChannelId);
+async function openPackageMessage(firstChannelId?: string, server?: string) {
+    const [next] = await upcomingPackageMessages(1, firstChannelId, server);
     if (!next) return false;
 
     const { channel, messageId, index } = next;
@@ -516,6 +524,24 @@ function PackageSettings() {
     );
 }
 
+/**
+ * Opens the next package message, or returns the channel to page back through next. A session with a `server` works
+ * only in that server, package messages first, then each channel; with `continueAfter`, every other server follows
+ * the same way, one at a time. Returns true after opening a package message, and undefined once nothing is left.
+ */
+async function nextStep(): Promise<Channel | true | undefined> {
+    const { channelId, continueAfter, server } = session;
+    const pinned = channelId && ChannelStore.getChannel(channelId);
+    const order = pinned ? [pinned, ...backfillOrder()] : backfillOrder();
+    const servers = !server ? [undefined] : continueAfter ? new Set([server, ...order.map(serverOf)]) : [server];
+
+    for (const current of servers) {
+        if (await openPackageMessage(channelId, current)) return true;
+        const channel = order.find(candidate => !done.has(candidate.id) && (!current || serverOf(candidate) === current));
+        if (channel) return channel;
+    }
+}
+
 /** Pages back through unfinished channels during sessions. Scheduled sessions pause while Discord is focused. */
 async function backfill(run: number) {
     session = nextScheduledSession(Date.now());
@@ -533,17 +559,17 @@ async function backfill(run: number) {
             session = nextScheduledSession(now);
         }
 
-        const { channelId, continueAfter, manual, pausedAt } = session;
+        const { channelId, continueAfter, manual, pausedAt, server } = session;
         const active = now >= session.start && !pausedAt && (manual || settings.store.autoBackfill && !WindowStore.isFocused());
-        const pinned = channelId && !done.has(channelId) ? ChannelStore.getChannel(channelId) : undefined;
-        if (active && await openPackageMessage(channelId)) {
+        const channel = active ? await nextStep() : undefined;
+        if (channel === true) {
             await nap(pageWait() - (Date.now() - now));
             continue;
         }
-        const channel = active && (pinned ?? backfillOrder().find(candidate => !done.has(candidate.id)));
         if (!channel) {
             if (active && manual) {
-                showToast({ text: "Backfill finished every channel.", variant: "success" });
+                const finished = server && !continueAfter ? serverLabel(server) : "every channel";
+                showToast({ text: `Backfill finished ${finished}.`, variant: "success" });
                 session = nextScheduledSession(now);
             }
             await nap(IDLE_CHECK_MS);
@@ -561,7 +587,7 @@ async function backfill(run: number) {
             await DataStore.set(DONE_KEY, [...done]);
         }
 
-        if (channel.id === channelId && done.has(channelId) && !continueAfter) {
+        if (channel.id === channelId && done.has(channelId) && !continueAfter && !server) {
             showToast({ text: "Backfill finished this channel.", variant: "success" });
             session = nextScheduledSession(Date.now());
             continue;
@@ -599,7 +625,13 @@ export default definePlugin({
                 options: [
                     {
                         name: "all",
-                        description: "Continue with your other channels once this one is finished.",
+                        description: "Continue with your other channels once this one is finished, or your other servers with server.",
+                        type: ApplicationCommandOptionType.BOOLEAN,
+                        required: false
+                    },
+                    {
+                        name: "server",
+                        description: "Finish this whole server, or all your DMs, instead of only this channel.",
                         type: ApplicationCommandOptionType.BOOLEAN,
                         required: false
                     },
@@ -662,7 +694,8 @@ export default definePlugin({
             }
 
             const continueAfter = findOption(options, "all", false);
-            if (done.has(channelId) && !continueAfter) {
+            const server = findOption(options, "server", false) ? serverOf(ctx.channel) : undefined;
+            if (done.has(channelId) && !continueAfter && !server) {
                 return showToast({ text: "This channel is already backed up to its first message." });
             }
 
@@ -672,15 +705,16 @@ export default definePlugin({
             const duration = findOption<number>(options, "duration");
             if (duration !== undefined && duration <= 0) return showToast({ text: "Give the duration as a number of hours above 0.", variant: "critical" });
 
-            session = { ...createSession(start, true, duration), channelId, continueAfter };
+            session = { ...createSession(start, true, duration), channelId, continueAfter, server };
             visiting = undefined;
             wakeUp();
-            const then = continueAfter ? "then your other channels" : "then it stops";
+            const target = server ? serverLabel(server) : "this channel";
+            const then = !continueAfter ? "then it stops" : server ? "then your other servers one at a time" : "then your other channels";
             const length = formatDurationMs(session.end - start, true, false);
             showToast({
                 text: at
-                    ? `Backfill starts at ${moment(start).format("LT")} with this channel, ${then}. Runs for up to ${length}.`
-                    : `Backfilling this channel, ${then}. Runs for up to ${length}.`
+                    ? `Backfill starts at ${moment(start).format("LT")} with ${target}, ${then}. Runs for up to ${length}.`
+                    : `Backfilling ${target}, ${then}. Runs for up to ${length}.`
             });
         }
     }, {
