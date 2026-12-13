@@ -10,6 +10,7 @@ Attachment downloads, off by default, are the one exception.
 - Channel history as you scroll
 - New messages and edits that arrive live
 - Search results and the recent-mentions inbox
+- The first and latest message of each thread and forum post in the lists Discord shows
 - Older history fetched by backfill, when it is on
 
 Each conversation gets one file with one raw Discord API message per line:
@@ -48,6 +49,11 @@ it focuses the message list and presses Home to reach the top of what's
 loaded, then Page Up, so Discord loads older messages as it would for you. The
 keys are real input sent to Discord's window. The archive saves what arrives. A
 channel is finished once Discord has loaded its first message.
+
+Threads and forum posts Discord has loaded are backfilled the same way, right
+after their channel. A forum has no messages of its own, so backfill opens it
+and presses End in its post list until no older posts load, then visits each
+post.
 
 Backfill only visits channels that are archived. **Backfill direct messages**
 and **Backfill server messages** narrow it further, so you can backfill only

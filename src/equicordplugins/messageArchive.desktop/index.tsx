@@ -327,14 +327,17 @@ function pageWait() {
     return Math.max(0, session.pageMs * (1 + between([-jitter, jitter])));
 }
 
-/** DMs first, then every readable server channel, limited to what the archive and backfill switches cover. */
+/**
+ * DMs first, then every readable server channel, each followed by the threads and forum posts Discord has loaded for
+ * it, limited to what the archive and backfill switches cover.
+ */
 function backfillOrder(): Channel[] {
     const { directMessages, backfillDirectMessages, serverMessages, backfillServerMessages } = settings.store;
     const privateChannels = directMessages && backfillDirectMessages ? ChannelStore.getSortedPrivateChannels() : [];
     const guildIds = serverMessages && backfillServerMessages ? GuildStore.getGuildIds().filter(serverInScope) : [];
     const guildChannels = guildIds.flatMap(guildId =>
         GuildChannelStore.getChannels(guildId).SELECTABLE
-            .flatMap(entry => "channel" in entry ? [entry.channel] : [])
+            .flatMap(entry => "channel" in entry ? [entry.channel, ...ChannelStore.getAllThreadsForParent(entry.channel.id)] : [])
             .filter(channel => PermissionStore.can(PermissionsBits.READ_MESSAGE_HISTORY, channel))
     );
     return [...privateChannels, ...guildChannels];
@@ -342,6 +345,8 @@ function backfillOrder(): Channel[] {
 
 /** The channel backfill last opened, so it jumps to the archive's oldest message once per visit. */
 let visiting: string | undefined;
+/** How many posts the forum being visited had at the last step, so it's finished once a step loads no more. */
+let forumPosts = 0;
 
 /**
  * Moves one step back through a channel the way a person would, so Discord makes every request itself and the
@@ -352,21 +357,38 @@ let visiting: string | undefined;
 async function scrollOlder(channel: Channel) {
     if (visiting !== channel.id || SelectedChannelStore.getChannelId() !== channel.id) {
         visiting = channel.id;
+        forumPosts = 0;
         const oldest = await Native.oldestMessageId(conversationPath(channel.id));
         NavigationRouter.transitionTo(`/channels/${channel.guild_id ?? "@me"}/${channel.id}${oldest ? `/${oldest}` : ""}`);
         return false;
     }
+    if (channel.isForumLikeChannel()) return scrollPosts(channel);
 
     const { ready, hasMoreBefore } = MessageStore.getMessages(channel.id);
     if (ready && !hasMoreBefore) return true;
 
-    await pressKeys("Home", "PageUp");
+    await pressKeys(document.querySelector<HTMLElement>(MESSAGE_LIST), "Home", "PageUp");
     return false;
 }
 
-/** Focuses the message list and presses each key as real input, with a short pause after each. */
-async function pressKeys(...keys: string[]) {
-    const list = document.querySelector<HTMLElement>(MESSAGE_LIST);
+/**
+ * A forum has no messages of its own, only posts, so a step focuses its post list and presses End, and Discord loads
+ * the next page of older posts. Backfill then visits each post like a channel. Returns true once a step loads no more.
+ */
+async function scrollPosts(forum: Channel) {
+    const posts = ChannelStore.getAllThreadsForParent(forum.id);
+    if (posts.length === forumPosts) return true;
+    forumPosts = posts.length;
+
+    // The post list carries no stable marker, so it's found as the scrolling ancestor of a post card on screen.
+    let list = document.querySelector(posts.map(({ id }) => `[data-item-id="${id}"]`).join())?.parentElement;
+    while (list && !(list.scrollHeight > list.clientHeight && /auto|scroll/.test(getComputedStyle(list).overflowY))) list = list.parentElement;
+    await pressKeys(list, "End");
+    return false;
+}
+
+/** Focuses a list and presses each key as real input, with a short pause after each. */
+async function pressKeys(list: HTMLElement | null | undefined, ...keys: string[]) {
     if (!list) return;
     if (!list.hasAttribute("tabindex")) list.tabIndex = -1;
     list.focus({ preventScroll: true });
@@ -388,7 +410,9 @@ async function waitForChannel(channelId: string) {
 }
 
 interface PackageTarget {
-    channel: Channel;
+    channelId: string;
+    /** The channel's server, or `@me` for DMs, as message links name it. */
+    server: string;
     messageId: string;
     /** Position of `messageId` in its package channel's list. */
     index: number;
@@ -406,9 +430,11 @@ async function upcomingPackageMessages(limit: number, firstChannelId?: string, s
     for (const { channelId, guildId, messageIds } of ordered) {
         let cursor = packageCursor[channelId] ?? 0;
         const channel = ChannelStore.getChannel(channelId);
-        if (cursor >= messageIds.length || !channel || unreachable.has(channelId)) continue;
-        if (server && serverOf(channel) !== server) continue;
-        if (channel.guild_id && !PermissionStore.can(PermissionsBits.VIEW_CHANNEL | PermissionsBits.READ_MESSAGE_HISTORY, channel)) continue;
+        // Discord only loads an archived thread once something opens it, so one it hasn't loaded is opened by link anyway.
+        const channelServer = channel ? serverOf(channel) : guildId && GuildStore.getGuild(guildId) ? guildId : undefined;
+        if (cursor >= messageIds.length || !channelServer || unreachable.has(channelId)) continue;
+        if (server && channelServer !== server) continue;
+        if (channel?.guild_id && !PermissionStore.can(PermissionsBits.VIEW_CHANNEL | PermissionsBits.READ_MESSAGE_HISTORY, channel)) continue;
 
         const path = conversationPath(channelId, guildId);
         if (!backfillInScope(path)) continue;
@@ -420,7 +446,7 @@ async function upcomingPackageMessages(limit: number, firstChannelId?: string, s
                 break;
             }
             cursor += offset;
-            upcoming.push({ channel, messageId: messageIds[cursor], index: cursor });
+            upcoming.push({ channelId, server: channelServer, messageId: messageIds[cursor], index: cursor });
             cursor++;
         }
         if (upcoming.length >= limit) break;
@@ -439,18 +465,18 @@ async function openPackageMessage(firstChannelId?: string, server?: string) {
     const [next] = await upcomingPackageMessages(1, firstChannelId, server);
     if (!next) return false;
 
-    const { channel, messageId, index } = next;
+    const { channelId, messageId, index } = next;
     visiting = undefined;
-    NavigationRouter.transitionTo(`/channels/${channel.guild_id ?? "@me"}/${channel.id}/${messageId}`);
+    NavigationRouter.transitionTo(`/channels/${next.server}/${channelId}/${messageId}`);
 
-    if (!await waitForChannel(channel.id)) {
-        if (SelectedChannelStore.getChannelId() !== channel.id) unreachable.add(channel.id);
+    if (!await waitForChannel(channelId)) {
+        if (SelectedChannelStore.getChannelId() !== channelId) unreachable.add(channelId);
         return true;
     }
-    packageCursor[channel.id] = index + 1;
+    packageCursor[channelId] = index + 1;
     await DataStore.set(PACKAGE_CURSOR_KEY, packageCursor);
     await sleep(JUMP_SCROLL_MS);
-    await pressKeys("PageDown", "PageUp", "PageUp");
+    await pressKeys(document.querySelector<HTMLElement>(MESSAGE_LIST), "PageDown", "PageUp", "PageUp");
     return true;
 }
 
@@ -481,11 +507,14 @@ async function removePackage() {
 
 const UPCOMING_COUNT = 3;
 
-function channelLabel(channel: Channel) {
+function channelLabel({ channelId, server }: PackageTarget) {
+    const channel = ChannelStore.getChannel(channelId);
+    const serverName = GuildStore.getGuild(server)?.name ?? "an unknown server";
+    if (!channel) return `a thread in ${serverName}`;
     const recipientId = channel.isDM() && channel.getRecipientId();
     if (recipientId) return `@${UserStore.getUser(recipientId)?.username ?? "unknown user"}`;
     if (channel.isGroupDM()) return channel.name || "Group DM";
-    return `#${channel.name} in ${GuildStore.getGuild(channel.guild_id)?.name ?? "an unknown server"}`;
+    return `#${channel.name} in ${serverName}`;
 }
 
 function PackageSettings() {
@@ -507,9 +536,9 @@ function PackageSettings() {
                     <Paragraph>
                         {pending ? "Finding the next messages…" : upcoming.length ? "Up next:" : "Every message you can still open is archived."}
                     </Paragraph>
-                    {!pending && upcoming.map(({ channel, messageId }) => (
-                        <Paragraph key={messageId}>
-                            {channelLabel(channel)}, {moment(SnowflakeUtils.extractTimestamp(messageId)).format("LLL")}
+                    {!pending && upcoming.map(target => (
+                        <Paragraph key={target.messageId}>
+                            {channelLabel(target)}, {moment(SnowflakeUtils.extractTimestamp(target.messageId)).format("LLL")}
                         </Paragraph>
                     ))}
                 </>
@@ -754,6 +783,18 @@ export default definePlugin({
         },
         SEARCH_FINISH({ messages }) {
             archive(messages);
+        },
+        LOAD_FORUM_POSTS({ threads }: { threads: Record<string, { first_message?: unknown; most_recent_message?: unknown; }>; }) {
+            archive(Object.values(threads).flatMap(({ first_message, most_recent_message }) => [first_message, most_recent_message]));
+        },
+        LOAD_THREADS_SUCCESS({ firstMessages, mostRecentMessages }) {
+            archive([firstMessages, mostRecentMessages]);
+        },
+        LOAD_ARCHIVED_THREADS_SUCCESS({ firstMessages, mostRecentMessages }) {
+            archive([firstMessages, mostRecentMessages]);
+        },
+        THREAD_LIST_SYNC({ mostRecentMessages }) {
+            archive(mostRecentMessages);
         }
     }
 });
