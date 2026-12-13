@@ -17,7 +17,7 @@ import { useAwaiter } from "@utils/react";
 import { formatDurationMs } from "@utils/text";
 import definePlugin, { OptionType, PluginNative, PluginSettingComponentProps } from "@utils/types";
 import { Channel } from "@vencord/discord-types";
-import { ChannelStore, GuildChannelStore, GuildStore, MessageStore, moment, NavigationRouter, PermissionsBits, PermissionStore, React, ScrollerThin, SelectedChannelStore, showToast, SnowflakeUtils, SortedGuildStore, TextInput, UserStore, useState, useStateFromStores, WindowStore } from "@webpack/common";
+import { ChannelStore, GuildChannelStore, GuildStore, lodash, MessageStore, moment, NavigationRouter, PermissionsBits, PermissionStore, React, ScrollerThin, SelectedChannelStore, showToast, SnowflakeUtils, SortedGuildStore, TextInput, UserStore, useState, useStateFromStores, WindowStore } from "@webpack/common";
 
 import type { Conversation, ConversationPath, PackageChannel, RawAttachment, RawMessage } from "./native";
 
@@ -151,7 +151,8 @@ function ServerSettings() {
 }
 
 function ScheduleSettings() {
-    const [schedule, setSchedule] = useState<Schedule>(() => settings.store.schedule);
+    // A plain copy: spreading the store's proxied arrays into the saved value would make it uncloneable, so it never reached disk.
+    const [schedule, setSchedule] = useState<Schedule>(() => lodash.cloneDeep(settings.store.schedule));
 
     const update = (next: Schedule) => {
         setSchedule(next);
